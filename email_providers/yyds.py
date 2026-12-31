@@ -18,8 +18,12 @@ logger = logging.getLogger(__name__)
 
 class YYDSProvider(EmailProvider):
     """
-    YYDS email provider.
-    Supports fixed domains or auto domain selection.
+    YYDS email provider -- NOT IMPLEMENTED.
+
+    create_email() only builds a string and get_inbox() calls an API that does
+    not exist, so registration would always wait 120s and fail. It is removed
+    from PROVIDERS and raises on construction so a bad config fails fast
+    instead of looking like it works (P0-3).
     """
 
     # Common YYDS domains (update as needed)
@@ -30,12 +34,12 @@ class YYDSProvider(EmailProvider):
     ]
 
     def __init__(self, config: Dict[str, Any] = None):
-        super().__init__(config)
-        self.fixed_domain = config.get("fixed_domain", "") if config else ""
-        self.auto_domain = config.get("auto_domain", True) if config else True
-        self.api_base = config.get("api_base", "https://api.yyds.com") if config else "https://api.yyds.com"
-        self.session = requests.Session()
-        self._inbox_cache = {}
+        # Fail fast: the methods below are kept only as a starting point for a
+        # future implementation and cannot be reached.
+        raise NotImplementedError(
+            "yyds provider has no working inbox API; use duckmail/mail_tm, "
+            "outlook or cloudflare_temp"
+        )
 
     def _get_domains(self) -> List[str]:
         """Get available domains."""

@@ -29,10 +29,14 @@ def convert_to_auth_format(
     This format can be used with various proxy/tools that
     expect OpenAI-compatible authentication.
     """
+    # `password` is accepted for backward compatibility but intentionally
+    # ignored: registration is passwordless, so any value here would be a
+    # historical fake. Always emit an empty value plus an explicit flag.
     auth_data = {
         "type": "openai",
         "email": email,
-        "password": password,
+        "password": "",
+        "password_set": False,
         "created_at": datetime.now().isoformat(),
     }
 
@@ -54,13 +58,19 @@ def convert_to_auth_format(
 def convert_file(input_path: Path, output_dir: Path = None) -> Optional[Path]:
     """Convert a single registration result file."""
     try:
-        with open(input_path) as f:
+        with open(input_path, encoding="utf-8") as f:
             data = json.load(f)
 
         email = data.get("email")
         if not email:
             print(f"Skipping {input_path}: no email found")
             return None
+
+        if data.get("password"):
+            print(
+                f"WARNING: {input_path}: source password is a historical fake "
+                "(never set on the OpenAI side); dropped from the converted output"
+            )
 
         # Convert to auth format
         auth_data = convert_to_auth_format(
@@ -71,7 +81,8 @@ def convert_file(input_path: Path, output_dir: Path = None) -> Optional[Path]:
             id_token=data.get("id_token"),
             additional_data={
                 k: v for k, v in data.items()
-                if k not in ["email", "password", "access_token", "refresh_token", "id_token", "type"]
+                if k not in ["email", "password", "password_set",
+                             "access_token", "refresh_token", "id_token", "type"]
             }
         )
 
@@ -84,7 +95,7 @@ def convert_file(input_path: Path, output_dir: Path = None) -> Optional[Path]:
             # Save alongside input with new name
             output_path = input_path.parent / f"auth_{input_path.name}"
 
-        with open(output_path, "w") as f:
+        with open(output_path, "w", encoding="utf-8") as f:
             json.dump(auth_data, f, indent=2)
 
         print(f"Converted: {input_path} -> {output_path}")
@@ -113,7 +124,7 @@ def scan_and_convert(
 
         # Check if it looks like a registration result
         try:
-            with open(json_file) as f:
+            with open(json_file, encoding="utf-8") as f:
                 data = json.load(f)
             if "email" in data and ("password" in data or "access_token" in data):
                 result = convert_file(json_file, output_dir)

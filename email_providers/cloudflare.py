@@ -1,9 +1,12 @@
 """
-Cloudflare Workers email provider.
+Cloudflare Workers email provider (LEGACY).
 Based on grokRegister-cpa cloudflare.py
 
-Supports custom Cloudflare Worker endpoints for email handling.
-Can work in anonymous or admin mode.
+This is the old Worker implementation. It is superseded by
+email_providers/cloudflare_temp.py, which is the one registered as
+"cloudflare_temp" in email_providers.PROVIDERS. This module is intentionally
+NOT registered ("cloudflare" is an unknown provider) and is kept only for
+reference / older deployments.
 """
 
 import requests

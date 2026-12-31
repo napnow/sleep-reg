@@ -15,6 +15,7 @@ import os
 import sys
 import time
 import random
+import hashlib
 import argparse
 import threading
 import logging
@@ -22,6 +23,7 @@ import queue
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, Any, List
+from urllib.parse import urlparse
 try:
     import tkinter as tk
     from tkinter import ttk, scrolledtext, filedialog, messagebox
@@ -41,13 +43,16 @@ for _stream in (sys.stdout, sys.stderr):
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from email_providers.common import EmailProvider
-from email_providers.duckmail import DuckMailProvider
-from email_providers.outlook import OutlookProvider
-from email_providers.cloudflare_temp import CloudflareTempProvider
+from email_providers import EmailProvider, EmailProviderError, get_provider
 from protocol.gpt_register import GPTRegistrar
 from browser_register import BrowserRegistrar
 from cpa_upload import CPAUploader
+
+# Always resolve config relative to this file, never the current working
+# directory: a systemd unit (or cron) starts with CWD=/ and used to silently
+# fall back to defaults, losing the proxy/upload settings (P0-4).
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_FILENAME = "config.json"
 
 EMAIL_PROVIDER_NAMES = ["duckmail", "mail_tm", "outlook", "cloudflare_temp"]
 
@@ -62,63 +67,79 @@ logger = logging.getLogger(__name__)
 class ChatGPTRegisterApp:
     """Main application class with GUI and CLI support."""
 
-    def __init__(self):
-        self.config = self._load_config()
+    def __init__(self, config_path: Optional[str] = None):
+        # --config argument -> BASE_DIR/config.json -> hard error (no silent defaults)
+        self.config_path = Path(config_path).expanduser() if config_path else BASE_DIR / CONFIG_FILENAME
+        self.config = self._load_config(self.config_path)
         self.running = False
         self.results = []
         self.email_provider = None
         self.ui_queue = queue.Queue()
 
-    def _load_config(self) -> Dict[str, Any]:
-        """Load configuration from config.json."""
-        config_path = Path("config.json")
-        if config_path.exists():
-            with open(config_path) as f:
-                return json.load(f)
-
-        # Return defaults
-        return {
-            "email_provider": "duckmail",
-            "email_config": {},
-            "register_mode": "protocol",
-            "register_workers": 2,
-            "count": 1,
-            "proxy": "",
-            "headless": True,
-            "chrome_profile": "",
-            "output_dir": "./accounts",
-            "timeout": 120,
-            "retries": 3,
-            "delay_between": [5, 15]
-        }
+    def _load_config(self, config_path: Path) -> Dict[str, Any]:
+        """Load configuration from an explicit path or kill the process loudly."""
+        if not config_path.exists():
+            raise SystemExit(
+                f"Config file not found: {config_path}\n"
+                f"Expected {BASE_DIR / CONFIG_FILENAME} next to {Path(__file__).name} "
+                f"(copy config.example.json to config.json), or pass --config <path>."
+            )
+        with open(config_path, encoding="utf-8") as f:
+            return json.load(f)
 
     def _save_config(self):
-        """Save current configuration."""
-        with open("config.json", "w", encoding="utf-8") as f:
+        """Save current configuration next to the script (not the CWD)."""
+        with open(self.config_path, "w", encoding="utf-8") as f:
             json.dump(self.config, f, indent=2)
 
     def _get_email_provider(self) -> EmailProvider:
-        """Get configured email provider instance."""
-        provider_name = self.config.get("email_provider", "duckmail")
+        """Build the configured provider; unknown names raise instead of downgrading."""
+        provider_name = str(self.config.get("email_provider") or "duckmail").strip()
         email_config = self.config.get("email_config", {}).get(provider_name, {})
+        return get_provider(provider_name, email_config or {})
 
-        if provider_name == "duckmail":
-            return DuckMailProvider(email_config)
-        elif provider_name == "mail_tm":
-            return DuckMailProvider(email_config)  # Same implementation
-        elif provider_name == "outlook":
-            return OutlookProvider(email_config)
-        elif provider_name == "cloudflare_temp":
-            return CloudflareTempProvider(email_config)
-        else:
-            # Default to duckmail
-            return DuckMailProvider({})
+    @staticmethod
+    def _redact_proxy(proxy) -> str:
+        """Describe the proxy for logs without leaking credentials."""
+        value = str(proxy or "").strip()
+        if not value:
+            return "disabled"
+        try:
+            parsed = urlparse(value if "://" in value else f"http://{value}")
+            host = parsed.hostname or ""
+            port = parsed.port
+        except ValueError:
+            return "enabled (unparseable URL, details hidden)"
+        if host and port:
+            return f"enabled {host}:{port}"
+        if host:
+            return f"enabled {host}"
+        return "enabled (details hidden)"
 
-    def generate_password(self) -> str:
-        """Generate a secure random password."""
-        import string
-        chars = string.ascii_letters + string.digits + "!@#$%^&*"
-        return ''.join(random.choices(chars, k=16))
+    @staticmethod
+    def _resolve_base_path(value) -> Optional[Path]:
+        """Resolve a configured path against BASE_DIR; absolute paths are kept."""
+        text = str(value or "").strip()
+        if not text:
+            return None
+        path = Path(text).expanduser()
+        if not path.is_absolute():
+            path = BASE_DIR / path
+        return path
+
+    def _resolve_output_dir(self) -> Path:
+        """Resolve output_dir relative to BASE_DIR, never the process CWD."""
+        return self._resolve_base_path(self.config.get("output_dir") or "./accounts")
+
+    def _log_startup_config(self):
+        """Print the effective config source and the settings that fail silently."""
+        self.log(f"Config file: {self.config_path}")
+        self.log(f"Register mode: {self.config.get('register_mode')}")
+        self.log(f"Email provider: {self.config.get('email_provider')}")
+        self.log(f"Proxy: {self._redact_proxy(self.config.get('proxy'))}")
+        self.log(f"Output dir: {self._resolve_output_dir()}")
+        upload = bool(self.config.get("cpa_remote_url") and self.config.get("cpa_management_key"))
+        self.log(f"CPA upload: {'enabled' if upload else 'disabled'}")
 
     def register_single(self, email: str = None) -> Optional[Dict[str, Any]]:
         """Register a single account."""
@@ -133,20 +154,18 @@ class ChatGPTRegisterApp:
                 email = self.email_provider.create_email()
                 self.log(f"Created email: {email}")
 
-            # Generate password
-            password = self.generate_password()
-
             if mode == "browser":
                 self.log("Browser mode: a Chrome window will open. Please complete signup when prompted.")
+                chrome_profile = self._resolve_base_path(self.config.get("chrome_profile"))
                 registrar = BrowserRegistrar(
                     email_provider=self.email_provider,
                     proxy=self.config.get("proxy"),
-                    chrome_profile=self.config.get("chrome_profile", ""),
+                    chrome_profile=str(chrome_profile) if chrome_profile else "",
                     headless=bool(self.config.get("headless", False)),
                     on_log=self.log,
                     on_progress=self.log,
                 )
-                result = registrar.register(email=email, password=password)
+                result = registrar.register(email=email)
             else:
                 # Protocol mode (pure HTTP via GPTRegistrar)
                 registrar = GPTRegistrar(
@@ -158,7 +177,7 @@ class ChatGPTRegisterApp:
 
                 self.log(f"Starting registration for {email}...")
 
-                result = registrar.register(email=email, password=password)
+                result = registrar.register(email=email)
 
             if result:
                 # Add additional info
@@ -196,6 +215,9 @@ class ChatGPTRegisterApp:
 
     def register_batch(self, count: int) -> List[Dict[str, Any]]:
         """Register multiple accounts."""
+        # Validate the provider configuration before doing anything else, so a
+        # typo fails immediately instead of silently falling back to mail.tm (P0-3).
+        self.email_provider = self._get_email_provider()
         results = []
         self.running = True
 
@@ -228,8 +250,8 @@ class ChatGPTRegisterApp:
 
     def _save_result(self, result: Dict[str, Any]):
         """Save registration result to file."""
-        output_dir = Path(self.config.get("output_dir", "./accounts"))
-        output_dir.mkdir(exist_ok=True)
+        output_dir = self._resolve_output_dir()
+        output_dir.mkdir(parents=True, exist_ok=True)
 
         # Save individual JSON
         email = result.get("email", "unknown")
@@ -239,10 +261,15 @@ class ChatGPTRegisterApp:
         with open(json_path, "w", encoding="utf-8") as f:
             json.dump(result, f, indent=2)
 
-        # Append to accounts.txt
+        # Append to accounts.txt. The second column is no longer a password
+        # (none is ever set on the OpenAI side): it is a short sha256
+        # fingerprint of the access_token, useful for checking which account a
+        # file belongs to without exposing the token itself.
         accounts_path = output_dir / "accounts.txt"
+        token = str(result.get("access_token") or "")
+        token_fp = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16] if token else ""
         with open(accounts_path, "a", encoding="utf-8") as f:
-            f.write(f"{email}----{result.get('password', '')}\n")
+            f.write(f"{email}----{token_fp}\n")
 
         self.log(f"Saved result to {json_path}")
 
@@ -273,8 +300,7 @@ class ChatGPTRegisterApp:
             count = 1
 
         self.log(f"Starting ChatGPT registration tool (count={count})")
-        self.log(f"Mode: {self.config.get('register_mode')}")
-        self.log(f"Email provider: {self.config.get('email_provider')}")
+        self._log_startup_config()
 
         results = self.register_batch(count)
 
@@ -283,7 +309,7 @@ class ChatGPTRegisterApp:
         if results:
             print("\nRegistered accounts:")
             for r in results:
-                print(f"  {r['email']} | Password: {r['password']}")
+                print(f"  {r['email']} | password_set={str(r.get('password_set', False)).lower()}")
 
     def run_gui(self):
         """Run GUI mode."""
@@ -362,6 +388,7 @@ class ChatGPTRegisterApp:
 
         # Override log method for GUI: worker threads only push to queue
         self.log = self._gui_log
+        self._log_startup_config()
 
         # Poll UI queue on the main thread (Tkinter is not thread-safe)
         root.after(100, self._poll_ui)
@@ -405,9 +432,16 @@ class ChatGPTRegisterApp:
 
         # Run in thread
         def run():
-            self.results = self.register_batch(self.config["count"])
-            self.ui_queue.put(("status", f"Completed: {len(self.results)} successful"))
-            self.ui_queue.put(("running", False))
+            try:
+                self.results = self.register_batch(self.config["count"])
+                self.ui_queue.put(("status", f"Completed: {len(self.results)} successful"))
+            except Exception as e:
+                # Provider/config errors must be visible, not just a traceback
+                # on stderr (P0-3/P0-4).
+                self._gui_log(f"Error: {e}")
+                self.ui_queue.put(("status", f"Failed: {e}"))
+            finally:
+                self.ui_queue.put(("running", False))
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -433,19 +467,18 @@ def main():
                         help="Run mode: gui or cli (default: gui)")
     parser.add_argument("--count", type=int, help="Number of accounts to register")
     parser.add_argument("--once", action="store_true", help="Register single account and exit")
-    parser.add_argument("--config", help="Path to config file")
+    parser.add_argument("--config", help=f"Path to config file (default: {BASE_DIR / CONFIG_FILENAME})")
 
     args = parser.parse_args()
 
-    app = ChatGPTRegisterApp()
-
-    # Override config path if specified
-    if args.config:
-        with open(args.config) as f:
-            app.config = json.load(f)
+    app = ChatGPTRegisterApp(config_path=args.config)
 
     if args.mode == "cli":
-        app.run_cli(count=args.count, once=args.once)
+        try:
+            app.run_cli(count=args.count, once=args.once)
+        except (ValueError, EmailProviderError) as e:
+            print(f"Config error: {e}", file=sys.stderr)
+            sys.exit(2)
     else:
         app.run_gui()
 

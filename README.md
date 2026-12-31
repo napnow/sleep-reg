@@ -40,6 +40,8 @@ playwright install chromium
 cp config.example.json config.json
 ```
 
+配置文件固定从**脚本所在目录**（`chatgpt_register_ttk.py` 同级的 `config.json`）读取，不再按当前工作目录查找；也可以用 `--config <path>` 指定其他路径。找不到配置文件会**直接报错退出**，不会退回默认值（避免 systemd/cron 下静默丢掉代理和上传配置）。启动日志会打印实际生效的配置路径、邮箱提供商、是否启用代理（只显示 `host:port`，不打印凭据）。
+
 主要配置项：
 
 ```json
@@ -146,11 +148,6 @@ agent 从 `config.json` 读取 `cpa_remote_url` 和 `cpa_management_key`（Beare
       "api_base": "https://your-worker.pages.dev",
       "api_key": "your-token"
     },
-    "cloudflare": {
-      "worker_url": "https://your-worker.workers.dev",
-      "admin_token": "your-token",
-      "domain": "your-domain.com"
-    },
     "outlook": {
       "email": "your-account@outlook.com",
       "app_password": "your-app-password"
@@ -159,19 +156,22 @@ agent 从 `config.json` 读取 `cpa_remote_url` 和 `cpa_management_key`（Beare
 }
 ```
 
-> 注意：`yyds` 提供商为实验性占位实现，目前无法接收验证码，请勿在生产环境使用。
+可用的 `email_provider` 只有 `duckmail` / `mail_tm` / `outlook` / `cloudflare_temp`；写错名字会在启动时直接报错，不会静默降级成 mail.tm。
+
+> 注意：`yyds`（无收信实现）和旧的 `cloudflare` Worker 实现已不再可用，统一使用 `cloudflare_temp`。
 
 ## 输出格式
 
 注册成功后在 `output_dir` 目录生成：
 
-1. `accounts.txt`: `email----password` 格式
+1. `accounts.txt`: `email----<access_token 指纹>` 格式。第二列**不再是密码**，而是 `sha256(access_token)` 的前 16 位，仅用于核对账号，避免明文暴露 token。
 2. `chatgpt_email_at_domain.json`: 完整注册信息
 
 ```json
 {
   "email": "user@example.com",
-  "password": "generated-password",
+  "password": "",
+  "password_set": false,
   "type": "chatgpt",
   "access_token": "...",
   "refresh_token": "...",
@@ -179,6 +179,8 @@ agent 从 `config.json` 读取 `cpa_remote_url` 和 `cpa_management_key`（Beare
   "registered_at": "2026-01-01T12:00:00"
 }
 ```
+
+> 注册流程是**免密**的：`password` 字段保留但始终为空，`password_set` 为 `false`。上传到 gpt2api 的 payload 也是同样结构（空密码 + `password_set: false`），下游请用 `access_token`/`refresh_token`，不要尝试密码登录。
 
 ## 技术架构
 
@@ -232,9 +234,10 @@ chatgpt_register_ttk.py    # 主入口 (GUI/CLI)
 
 ⚠️ **浏览器模式隐私提醒**
 
-浏览器模式默认使用**全新临时 profile**（`chrome_profile` 留空时），不触碰本机 Chrome 数据。
-若配置了 `chrome_profile`，会把该 profile 的 `Cookies`/`Local State`/`Preferences` 复制到临时目录用于会话持久化。
-为避免泄露个人账号信息，建议：
+浏览器模式**默认完全不触碰本机 Chrome 数据**：`chrome_profile` 留空时，每次都在系统临时目录下用 `tempfile.mkdtemp()` 新建一个 0700 的全新 profile，注册结束（无论成功或失败）后立即删除。
+
+只有你**显式配置**了 `chrome_profile` 时，才会把该目录下的 `Cookies` / `Local State` / `Preferences` 复制到一个新建的 0700 临时目录供浏览器使用，并在注册结束时删除。注意：配置 `chrome_profile` 等于把本机 Chrome 的登录态交给本工具，而 Chrome 的 Cookie 通常由 DPAPI/Keychain 加密、复制后往往也复用不了会话——除非你明确需要，否则请保持为空。
+建议：
 - 保持 `chrome_profile` 为空（每次全新 profile）
 - 或使用独立浏览器/虚拟机运行
 - 不要在共用/办公电脑上配置个人 profile 运行浏览器模式

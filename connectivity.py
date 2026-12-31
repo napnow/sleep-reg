@@ -148,7 +148,7 @@ if __name__ == "__main__":
     # Load config if exists
     config = {}
     try:
-        with open("config.json") as f:
+        with open("config.json", encoding="utf-8") as f:
             config = json.load(f)
     except:
         pass

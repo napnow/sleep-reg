@@ -75,7 +75,11 @@ class CPAUploader:
         """Build the account dict expected by gpt2api /api/accounts."""
         result = {
             "email": str(account.get("email") or "").strip(),
-            "password": str(account.get("password") or "").strip(),
+            # Registration is passwordless, so a password is never set on the
+            # OpenAI side. Keep the key for downstream parsers but always send
+            # it empty; password_set tells the consumer not to try a login.
+            "password": "",
+            "password_set": False,
             "access_token": str(account.get("access_token") or account.get("accessToken") or "").strip(),
             "type": str(account.get("type") or "chatgpt").strip(),
         }

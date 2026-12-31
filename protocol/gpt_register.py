@@ -17,13 +17,12 @@ Flow:
 import json
 import random
 import re
-import secrets
 import string
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
-from urllib.parse import urlparse, parse_qs, urljoin
+from urllib.parse import urlparse, parse_qs
 
 from curl_cffi import requests as curl_requests
 
@@ -484,29 +483,18 @@ class GPTRegistrar:
         return session_data
 
     def register(self, email: str, password: str = "") -> dict:
+        # `password` is accepted for backward compatibility but intentionally
+        # ignored: this flow is passwordless, so no password is ever set on the
+        # OpenAI side. The result therefore carries password="" and
+        # password_set=False (P0-2).
+        #
+        # `_continue_username` already raises unless page_type is
+        # email_otp_verification, so the former create_account_password branch
+        # was unreachable; it and its helpers were removed rather than left as
+        # dead code that looks like a working feature.
         first_name, last_name = _random_name()
         self._chatgpt_web_authorize(email)
-        data = self._continue_username(email)
-        page_type = str((data.get("page") or {}).get("type") or "").strip()
-
-        if page_type == "create_account_password":
-            # Traditional password signup branch
-            self._log("Entering password signup branch")
-            if not password:
-                password = self._generate_password()
-            self._register_user(email, password)
-            self._send_otp()
-            code = self.email_provider.wait_for_code(email, timeout=120)
-            if not code:
-                raise RuntimeError("Timed out waiting for verification code")
-            self._log(f"Got verification code: {self._mask_code(code)}")
-            self._validate_otp(code)
-            continue_url = self._create_account(f"{first_name} {last_name}", _random_birthdate())
-            callback_url = self._capture_callback(continue_url)
-            session_data = self._complete_callback(callback_url)
-            result = self._session_result(email, session_data)
-            result["password"] = password
-            return result
+        self._continue_username(email)
 
         # passwordless_signup branch
         self._progress("Waiting for verification code...")
@@ -529,7 +517,8 @@ class GPTRegistrar:
         access_token = str(session_data.get("accessToken") or session_data.get("access_token") or "").strip()
         result = {
             "email": str(user.get("email") or email).strip(),
-            "password": password,
+            "password": "",
+            "password_set": False,
             "access_token": access_token,
             "type": "chatgpt",
         }
@@ -550,102 +539,3 @@ class GPTRegistrar:
         """Mask verification codes in logs."""
         return code if len(code) <= 2 else f"{code[:2]}***{code[-2:]}"
 
-    def _generate_password(self) -> str:
-        chars = string.ascii_letters + string.digits + "!@#$%"
-        value = list(
-            secrets.choice(string.ascii_uppercase)
-            + secrets.choice(string.ascii_lowercase)
-            + secrets.choice(string.digits)
-            + secrets.choice("!@#$%")
-            + "".join(secrets.choice(chars) for _ in range(12))
-        )
-        random.shuffle(value)
-        return "".join(value)
-
-    def _register_user(self, email: str, password: str) -> None:
-        self._progress("Registering password...")
-        url = f"{AUTH_BASE}/api/accounts/user/register"
-        sentinel_token, so_token, oai_sc = build_sentinel_with_so_token(
-            self.session, self.device_id, "username_password_create",
-            user_agent=self.fingerprint["user_agent"],
-            sec_ch_ua=self.fingerprint["sec_ch_ua"],
-        )
-        self._set_sentinel_cookie(oai_sc)
-        headers = self._auth_headers(f"{AUTH_BASE}/create-account/password")
-        headers["openai-sentinel-token"] = sentinel_token
-        if so_token:
-            headers["openai-sentinel-so-token"] = so_token
-        resp = self._request("post", url, headers=headers, json={"username": email, "password": password})
-        if resp.status_code != 200:
-            raise RuntimeError(f"user_register_http_{resp.status_code}: {resp.text[:300]}")
-        self._otp_sentinel_token = sentinel_token
-        self._otp_sentinel_so_token = so_token
-
-    def _create_account(self, name: str, birthdate: str) -> str:
-        self._progress("Creating account profile...")
-        url = f"{AUTH_BASE}/api/accounts/create_account"
-        sentinel_token, so_token, oai_sc = build_sentinel_with_so_token(
-            self.session, self.device_id, "create_account",
-            user_agent=self.fingerprint["user_agent"],
-            sec_ch_ua=self.fingerprint["sec_ch_ua"],
-        )
-        self._set_sentinel_cookie(oai_sc)
-        headers = self._auth_headers(f"{AUTH_BASE}/about-you")
-        headers["openai-sentinel-token"] = sentinel_token
-        if so_token:
-            headers["openai-sentinel-so-token"] = so_token
-        resp = self._request("post", url, headers=headers, json={"name": name, "birthdate": birthdate}, allow_redirects=False)
-        data = resp.json() if resp.text else {}
-        if resp.status_code not in (200, 302):
-            raise RuntimeError(f"create_account_http_{resp.status_code}: {json.dumps(data, ensure_ascii=False)[:300]}")
-        continue_url = (
-            str(data.get("continue_url") or "").strip()
-            or str(resp.headers.get("Location") or "").strip()
-            or str(resp.url or "").strip()
-        )
-        if not continue_url:
-            raise RuntimeError("create_account missing continue_url")
-        return self._absolute_auth_url(continue_url)
-
-    def _capture_callback(self, continue_url: str) -> str:
-        self._progress("Following OAuth callback...")
-        current = self._absolute_auth_url(continue_url)
-        for _ in range(12):
-            parsed = urlparse(current)
-            if parsed.scheme == "https" and parsed.netloc == "chatgpt.com" and parsed.path == CALLBACK_PATH:
-                return current
-            headers = self._auth_nav_headers(f"{AUTH_BASE}/about-you")
-            resp = self._request("get", current, headers=headers, allow_redirects=False)
-            if resp is None:
-                break
-            if resp.status_code not in (301, 302, 303, 307, 308):
-                break
-            location = str(resp.headers.get("Location") or "").strip()
-            if not location:
-                break
-            current = urljoin(current, location)
-        raise RuntimeError(f"could not capture callback: {current[:200]}")
-
-    def _session_result(self, email: str, session_data: dict) -> dict:
-        user = session_data.get("user") if isinstance(session_data.get("user"), dict) else {}
-        access_token = str(session_data.get("accessToken") or session_data.get("access_token") or "").strip()
-        result = {
-            "email": str(user.get("email") or email).strip(),
-            "access_token": access_token,
-            "type": "chatgpt",
-        }
-        for camel, snake in (("refreshToken", "refresh_token"), ("idToken", "id_token"),
-                             ("sessionToken", "session_token"), ("expires", "expired")):
-            value = str(session_data.get(camel) or session_data.get(snake) or "").strip()
-            if value:
-                result[snake] = value
-        user_id = str(user.get("id") or user.get("user_id") or "").strip()
-        if user_id:
-            result["user_id"] = user_id
-        return result
-
-    def _absolute_auth_url(self, url: str) -> str:
-        value = str(url or "").strip()
-        if value.startswith("/"):
-            return f"{AUTH_BASE}{value}"
-        return value

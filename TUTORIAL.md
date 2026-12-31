@@ -48,7 +48,7 @@ cp config.example.json config.json
 
 ## 4. 配置
 
-编辑 `config.json`：
+编辑 `config.json`（必须放在本脚本同目录；也可用 `--config <path>` 指定，找不到会直接报错退出）：
 
 ```jsonc
 {
@@ -71,7 +71,8 @@ cp config.example.json config.json
 | `duckmail` / `mail_tm` | 无需配置 | 开箱即用 |
 | `cloudflare_temp` | `api_base` + `api_key` | 自建 Pages 临时邮箱 |
 | `outlook` | `email` + `app_password` | 需要 Outlook 应用密码 |
-| `yyds` | 不推荐 | 实验性占位实现，收不到验证码 |
+
+> `yyds` 没有可用收信实现，`cloudflare`（旧版 Worker）也已被 `cloudflare_temp` 取代；配置这两个名字会在启动时报错，不会静默降级。
 
 ## 5. 使用教程
 
@@ -123,16 +124,21 @@ python chatgpt_register_ttk.py cli --once
 
 ```
 accounts/
-├── accounts.txt                # email----password 格式
+├── accounts.txt                # email----<access_token 指纹> 格式
 └── chatgpt_邮箱名.json          # 完整信息（含 access_token）
 ```
+
+> 注册是**免密**的：json 里 `password` 恒为空、`password_set` 为 `false`；`accounts.txt` 第二列是 `sha256(access_token)` 前 16 位，不是密码。请用 `access_token` / `refresh_token` 使用账号，不要尝试密码登录。
 
 配置了 `cpa_remote_url` + `cpa_management_key` 后，每个注册成功的账号会自动 `POST /api/accounts` 上传到你的 gpt2api 服务器（日志中显示 `CPA upload OK` 即成功）。
 
 ## 7. 常见问题（FAQ）
 
 **Q: 浏览器模式点了开始但 Chrome 没弹出来？**
-A: 检查 `chrome_profile` 指向的目录是否存在；Windows 下需要 Chrome 已安装。
+A: 检查 `chrome_profile` 指向的目录是否存在（留空则会用全新的临时 profile）；Windows 下需要 Chrome 已安装。
+
+**Q: 浏览器模式会动我本机的 Chrome 登录状态吗？**
+A: 不会。`chrome_profile` 留空时只使用临时目录里的全新 profile；只有显式配置了 `chrome_profile` 才会复制该目录的 Cookies 等文件到 0700 临时目录，并在注册结束后删除。
 
 **Q: 验证码超时收不到？**
 A: 检查代理连通性、邮箱提供商配置；`timeout` 默认 120 秒。

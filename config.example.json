@@ -7,15 +7,6 @@
     "mail_tm": {
       "api_base": "https://api.mail.tm"
     },
-    "yyds": {
-      "fixed_domain": "",
-      "auto_domain": true
-    },
-    "cloudflare": {
-      "worker_url": "",
-      "admin_token": "",
-      "domain": ""
-    },
     "cloudflare_temp": {
       "api_base": "https://your-worker.pages.dev",
       "api_key": "your-jwt-or-key",
