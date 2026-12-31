@@ -29,10 +29,14 @@ def convert_to_auth_format(
     This format can be used with various proxy/tools that
     expect OpenAI-compatible authentication.
     """
+    # `password` is accepted for backward compatibility but intentionally
+    # ignored: registration is passwordless, so any value here would be a
+    # historical fake. Always emit an empty value plus an explicit flag.
     auth_data = {
         "type": "openai",
         "email": email,
-        "password": password,
+        "password": "",
+        "password_set": False,
         "created_at": datetime.now().isoformat(),
     }
 
@@ -62,6 +66,12 @@ def convert_file(input_path: Path, output_dir: Path = None) -> Optional[Path]:
             print(f"Skipping {input_path}: no email found")
             return None
 
+        if data.get("password"):
+            print(
+                f"WARNING: {input_path}: source password is a historical fake "
+                "(never set on the OpenAI side); dropped from the converted output"
+            )
+
         # Convert to auth format
         auth_data = convert_to_auth_format(
             email=email,
@@ -71,7 +81,8 @@ def convert_file(input_path: Path, output_dir: Path = None) -> Optional[Path]:
             id_token=data.get("id_token"),
             additional_data={
                 k: v for k, v in data.items()
-                if k not in ["email", "password", "access_token", "refresh_token", "id_token", "type"]
+                if k not in ["email", "password", "password_set",
+                             "access_token", "refresh_token", "id_token", "type"]
             }
         )
 

@@ -116,12 +116,28 @@ class ChatGPTRegisterApp:
             return f"enabled {host}"
         return "enabled (details hidden)"
 
+    @staticmethod
+    def _resolve_base_path(value) -> Optional[Path]:
+        """Resolve a configured path against BASE_DIR; absolute paths are kept."""
+        text = str(value or "").strip()
+        if not text:
+            return None
+        path = Path(text).expanduser()
+        if not path.is_absolute():
+            path = BASE_DIR / path
+        return path
+
+    def _resolve_output_dir(self) -> Path:
+        """Resolve output_dir relative to BASE_DIR, never the process CWD."""
+        return self._resolve_base_path(self.config.get("output_dir") or "./accounts")
+
     def _log_startup_config(self):
         """Print the effective config source and the settings that fail silently."""
         self.log(f"Config file: {self.config_path}")
         self.log(f"Register mode: {self.config.get('register_mode')}")
         self.log(f"Email provider: {self.config.get('email_provider')}")
         self.log(f"Proxy: {self._redact_proxy(self.config.get('proxy'))}")
+        self.log(f"Output dir: {self._resolve_output_dir()}")
         upload = bool(self.config.get("cpa_remote_url") and self.config.get("cpa_management_key"))
         self.log(f"CPA upload: {'enabled' if upload else 'disabled'}")
 
@@ -140,10 +156,11 @@ class ChatGPTRegisterApp:
 
             if mode == "browser":
                 self.log("Browser mode: a Chrome window will open. Please complete signup when prompted.")
+                chrome_profile = self._resolve_base_path(self.config.get("chrome_profile"))
                 registrar = BrowserRegistrar(
                     email_provider=self.email_provider,
                     proxy=self.config.get("proxy"),
-                    chrome_profile=self.config.get("chrome_profile", ""),
+                    chrome_profile=str(chrome_profile) if chrome_profile else "",
                     headless=bool(self.config.get("headless", False)),
                     on_log=self.log,
                     on_progress=self.log,
@@ -233,8 +250,8 @@ class ChatGPTRegisterApp:
 
     def _save_result(self, result: Dict[str, Any]):
         """Save registration result to file."""
-        output_dir = Path(self.config.get("output_dir", "./accounts"))
-        output_dir.mkdir(exist_ok=True)
+        output_dir = self._resolve_output_dir()
+        output_dir.mkdir(parents=True, exist_ok=True)
 
         # Save individual JSON
         email = result.get("email", "unknown")
