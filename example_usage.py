@@ -26,11 +26,9 @@ def example_simple_registration():
     email = email_provider.create_email()
     print(f"Email: {email}")
 
-    # 3. Generate password
-    import random
-    import string
-    password = ''.join(random.choices(string.ascii_letters + string.digits, k=16))
-    print(f"Password: {password}")
+    # 3. Registration is passwordless: no password is set on the OpenAI side,
+    # so do not generate or pass one. The result carries password="" and
+    # password_set=False.
 
     # 4. Create registrar
     registrar = GPTRegistrar(
@@ -42,7 +40,7 @@ def example_simple_registration():
 
     # 5. Perform registration
     print(f"\nStarting registration for {email}...")
-    result = registrar.register(email=email, password=password)
+    result = registrar.register(email=email)
 
     # 6. Handle result
     if result:
@@ -53,7 +51,7 @@ def example_simple_registration():
         # Save result
         import json
         output_file = f"account_{email.replace('@', '_at_').replace('.', '_')}.json"
-        with open(output_file, "w") as f:
+        with open(output_file, "w", encoding="utf-8") as f:
             json.dump(result, f, indent=2)
         print(f"\nResult saved to {output_file}")
     else:
@@ -74,9 +72,8 @@ def example_with_proxy():
     )
 
     email = email_provider.create_email()
-    password = "YourSecurePassword123!"
 
-    result = registrar.register(email=email, password=password)
+    result = registrar.register(email=email)
 
     return result
 

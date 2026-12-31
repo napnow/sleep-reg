@@ -101,7 +101,7 @@ def test_config():
 
     if config_path.exists():
         try:
-            with open(config_path) as f:
+            with open(config_path, encoding="utf-8") as f:
                 config = json.load(f)
             print(f"  ✓ config.json loaded ({len(config)} settings)")
             return True
@@ -111,7 +111,7 @@ def test_config():
     elif example_path.exists():
         print("  ⚠ Using config.example.json (copy to config.json)")
         try:
-            with open(example_path) as f:
+            with open(example_path, encoding="utf-8") as f:
                 config = json.load(f)
             print(f"  ✓ config.example.json loaded")
             return True

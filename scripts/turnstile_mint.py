@@ -161,7 +161,7 @@ def main():
         }
 
         if args.output:
-            with open(args.output, "w") as f:
+            with open(args.output, "w", encoding="utf-8") as f:
                 json.dump(result, f)
             print(f"Token saved to {args.output}")
         else:

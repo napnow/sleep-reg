@@ -54,7 +54,7 @@ def convert_to_auth_format(
 def convert_file(input_path: Path, output_dir: Path = None) -> Optional[Path]:
     """Convert a single registration result file."""
     try:
-        with open(input_path) as f:
+        with open(input_path, encoding="utf-8") as f:
             data = json.load(f)
 
         email = data.get("email")
@@ -84,7 +84,7 @@ def convert_file(input_path: Path, output_dir: Path = None) -> Optional[Path]:
             # Save alongside input with new name
             output_path = input_path.parent / f"auth_{input_path.name}"
 
-        with open(output_path, "w") as f:
+        with open(output_path, "w", encoding="utf-8") as f:
             json.dump(auth_data, f, indent=2)
 
         print(f"Converted: {input_path} -> {output_path}")
@@ -113,7 +113,7 @@ def scan_and_convert(
 
         # Check if it looks like a registration result
         try:
-            with open(json_file) as f:
+            with open(json_file, encoding="utf-8") as f:
                 data = json.load(f)
             if "email" in data and ("password" in data or "access_token" in data):
                 result = convert_file(json_file, output_dir)

@@ -26,21 +26,22 @@ from playwright.sync_api import sync_playwright
 
 
 def _chrome_profile_copy(src_profile: str = "") -> str:
-    """Copy real Chrome profile for persistent context (avoids locking)."""
-    if not src_profile:
-        candidates = [
-            str(Path(os.environ.get("LOCALAPPDATA", "")) / "Google" / "Chrome" / "User Data" / "Default"),
-            str(Path(os.environ.get("LOCALAPPDATA", "")) / "Google" / "Chrome" / "User Data" / "Profile 1"),
-        ]
-        for c in candidates:
-            if Path(c).exists():
-                src_profile = c
-                break
+    """Copy an explicitly configured Chrome profile into a private temp dir.
+
+    This never auto-detects the local Chrome data: when src_profile is empty or
+    does not exist, it returns "" and the caller uses a fresh temp profile, so
+    the operator's real cookies are never touched by default. The returned
+    directory is created by this function (0700) and must be deleted by the
+    caller when registration finishes.
+    """
     if not src_profile or not Path(src_profile).exists():
         return ""
 
-    dst = Path(tempfile.gettempdir()) / "opencode" / f"chrome_profile_{int(time.time())}"
-    dst.mkdir(parents=True, exist_ok=True)
+    dst = Path(tempfile.mkdtemp(prefix="opencode_chrome_"))
+    try:
+        os.chmod(dst, 0o700)  # mkdtemp already does this on POSIX; explicit for clarity
+    except OSError:
+        pass
     for f in ("Cookies", "Local State", "Preferences"):
         s = Path(src_profile) / f
         if not s.exists():
@@ -392,11 +393,19 @@ class BrowserRegistrar:
             if hasattr(self.email_provider, "_current_jwt"):
                 pass  # keep existing JWT if already created for this address
 
-        profile = _chrome_profile_copy(self.chrome_profile)
+        profile = ""
+        profile_owned = False
+        if self.chrome_profile:
+            profile = _chrome_profile_copy(self.chrome_profile)
+            if profile:
+                profile_owned = True
+                self._log(f"Copied configured Chrome profile to temp dir: {profile}")
+            else:
+                self._log(f"Chrome profile not found: {self.chrome_profile!r}, using fresh temp profile")
         if not profile:
-            import tempfile as _tempfile
-            profile = _tempfile.mkdtemp(prefix="opencode_chrome_")
-            self._log("No Chrome profile, using fresh temp profile")
+            profile = tempfile.mkdtemp(prefix="opencode_chrome_")
+            profile_owned = True
+            self._log("Using fresh temp profile")
 
         # Use the real Chrome channel when a system Chrome is present,
         # otherwise fall back to the bundled Playwright Chromium (e.g. on servers).
@@ -412,113 +421,122 @@ class BrowserRegistrar:
         proxy_cfg = {"server": self.proxy} if self.proxy else None
         result: Dict[str, Any] = {}
 
-        with sync_playwright() as p:
-            ctx = p.chromium.launch_persistent_context(
-                profile,
-                channel=channel,
-                headless=self.headless,
-                proxy=proxy_cfg,
-                args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
-            )
-            try:
-                page = ctx.new_page()
-                page.goto("https://chatgpt.com/auth/login", wait_until="load", timeout=60000)
-                time.sleep(4)
-
-                # Fill email
-                self._progress("Filling email...")
-                self._fill_first(
-                    page,
-                    ["input[type='email']", "input[name='email']", "input[type='text']"],
-                    email,
+        try:
+            with sync_playwright() as p:
+                ctx = p.chromium.launch_persistent_context(
+                    profile,
+                    channel=channel,
+                    headless=self.headless,
+                    proxy=proxy_cfg,
+                    args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
                 )
-                page.keyboard.press("Enter")
-                self._log("Email submitted")
-                time.sleep(3)
+                try:
+                    page = ctx.new_page()
+                    page.goto("https://chatgpt.com/auth/login", wait_until="load", timeout=60000)
+                    time.sleep(4)
 
-                # Wait for and fill OTP
-                self._progress("Waiting for verification code...")
-                code = self.email_provider.wait_for_code(email, timeout=90)
-                if not code:
-                    raise RuntimeError("Timed out waiting for verification code")
-                self._log(f"Got verification code: {code}")
+                    # Fill email
+                    self._progress("Filling email...")
+                    self._fill_first(
+                        page,
+                        ["input[type='email']", "input[name='email']", "input[type='text']"],
+                        email,
+                    )
+                    page.keyboard.press("Enter")
+                    self._log("Email submitted")
+                    time.sleep(3)
 
-                self._progress("Filling verification code...")
-                filled = self._fill_first(
-                    page,
-                    [
-                        "input[autocomplete='one-time-code']",
-                        "input[inputmode='numeric']",
-                        "input[placeholder*='code']",
-                        "input[placeholder*='Code']",
-                    ],
-                    code,
-                )
-                if not filled:
-                    for inp in page.locator("input:visible[type='text']").all():
-                        ph = inp.get_attribute("placeholder") or ""
-                        if "email" not in ph.lower():
-                            inp.fill(code, timeout=5000)
-                            filled = True
-                            break
-                if not filled:
-                    raise RuntimeError("Could not find OTP input")
-                self._log("OTP filled")
-                self._progress("Auto-completing signup...")
-                if not self._auto_complete_signup(page):
-                    self._log("Auto-complete unavailable - PLEASE click Continue/complete signup manually in the browser window")
+                    # Wait for and fill OTP
+                    self._progress("Waiting for verification code...")
+                    code = self.email_provider.wait_for_code(email, timeout=90)
+                    if not code:
+                        raise RuntimeError("Timed out waiting for verification code")
+                    self._log(f"Got verification code: {code}")
 
-                # Wait for signup to complete, polling session token
-                self._progress("Waiting for signup to complete...")
-                start = time.time()
-                session_data = {}
-                last_welcome_click = 0.0
-                while time.time() - start < 300:
-                    time.sleep(2)
-                    try:
-                        resp = page.request.get("https://chatgpt.com/api/auth/session")
-                        if resp.status == 200:
-                            data = resp.json() if resp.text else {}
-                            if data and data.get("accessToken"):
-                                session_data = data
+                    self._progress("Filling verification code...")
+                    filled = self._fill_first(
+                        page,
+                        [
+                            "input[autocomplete='one-time-code']",
+                            "input[inputmode='numeric']",
+                            "input[placeholder*='code']",
+                            "input[placeholder*='Code']",
+                        ],
+                        code,
+                    )
+                    if not filled:
+                        for inp in page.locator("input:visible[type='text']").all():
+                            ph = inp.get_attribute("placeholder") or ""
+                            if "email" not in ph.lower():
+                                inp.fill(code, timeout=5000)
+                                filled = True
                                 break
-                    except Exception:
-                        pass
-                    # auto-click the welcome Continue CTA on chatgpt.com
-                    if not session_data and time.time() - last_welcome_click > 5:
+                    if not filled:
+                        raise RuntimeError("Could not find OTP input")
+                    self._log("OTP filled")
+                    self._progress("Auto-completing signup...")
+                    if not self._auto_complete_signup(page):
+                        self._log("Auto-complete unavailable - PLEASE click Continue/complete signup manually in the browser window")
+
+                    # Wait for signup to complete, polling session token
+                    self._progress("Waiting for signup to complete...")
+                    start = time.time()
+                    session_data = {}
+                    last_welcome_click = 0.0
+                    while time.time() - start < 300:
+                        time.sleep(2)
                         try:
-                            if "chatgpt.com" in page.url and self._click_welcome_continue(page):
-                                last_welcome_click = time.time()
+                            resp = page.request.get("https://chatgpt.com/api/auth/session")
+                            if resp.status == 200:
+                                data = resp.json() if resp.text else {}
+                                if data and data.get("accessToken"):
+                                    session_data = data
+                                    break
                         except Exception:
                             pass
+                        # auto-click the welcome Continue CTA on chatgpt.com
+                        if not session_data and time.time() - last_welcome_click > 5:
+                            try:
+                                if "chatgpt.com" in page.url and self._click_welcome_continue(page):
+                                    last_welcome_click = time.time()
+                            except Exception:
+                                pass
 
-                if not session_data:
-                    raise RuntimeError("Registration may have completed but no access token found")
+                    if not session_data:
+                        raise RuntimeError("Registration may have completed but no access token found")
 
-                # Extract result
-                user = session_data.get("user") if isinstance(session_data.get("user"), dict) else {}
-                result = {
-                    "email": str(user.get("email") or email).strip(),
-                    "password": password,
-                    "access_token": str(session_data.get("accessToken") or session_data.get("access_token") or "").strip(),
-                    "type": "chatgpt",
-                }
-                for camel, snake in (("refreshToken", "refresh_token"), ("idToken", "id_token"),
-                                     ("sessionToken", "session_token"), ("expires", "expired")):
-                    value = str(session_data.get(camel) or session_data.get(snake) or "").strip()
-                    if value:
-                        result[snake] = value
-                user_id = str(user.get("id") or user.get("user_id") or "").strip()
-                if user_id:
-                    result["user_id"] = user_id
-                account = session_data.get("account") if isinstance(session_data.get("account"), dict) else {}
-                if account.get("id"):
-                    result["account_id"] = account.get("id")
+                    # Extract result. The browser flow never sets a password on
+                    # the OpenAI side, so `password` is deliberately empty and
+                    # `password_set` tells downstream consumers not to try one.
+                    user = session_data.get("user") if isinstance(session_data.get("user"), dict) else {}
+                    result = {
+                        "email": str(user.get("email") or email).strip(),
+                        "password": "",
+                        "password_set": False,
+                        "access_token": str(session_data.get("accessToken") or session_data.get("access_token") or "").strip(),
+                        "type": "chatgpt",
+                    }
+                    for camel, snake in (("refreshToken", "refresh_token"), ("idToken", "id_token"),
+                                         ("sessionToken", "session_token"), ("expires", "expired")):
+                        value = str(session_data.get(camel) or session_data.get(snake) or "").strip()
+                        if value:
+                            result[snake] = value
+                    user_id = str(user.get("id") or user.get("user_id") or "").strip()
+                    if user_id:
+                        result["user_id"] = user_id
+                    account = session_data.get("account") if isinstance(session_data.get("account"), dict) else {}
+                    if account.get("id"):
+                        result["account_id"] = account.get("id")
 
-                if not result["access_token"]:
-                    raise RuntimeError("Registration complete but no access_token")
+                    if not result["access_token"]:
+                        raise RuntimeError("Registration complete but no access_token")
 
-                self._log(f"Registration successful: {result['email']}")
-                return result
-            finally:
-                ctx.close()
+                    self._log(f"Registration successful: {result['email']}")
+                    return result
+                finally:
+                    ctx.close()
+        finally:
+            if profile_owned:
+                shutil.rmtree(profile, ignore_errors=True)
+                if Path(profile).exists():
+                    self._log(f"Warning: could not fully remove temp profile: {profile}")
